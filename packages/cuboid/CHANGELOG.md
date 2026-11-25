@@ -101,3 +101,7 @@ Initial public release.
 
 - Broad unit test coverage across every create/delete command, the project
   bootstrap step, the template packaging/sync tooling, and the installer.
+
+## 0.3.0 - 2026-11-26
+
+New release with generate command

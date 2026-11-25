@@ -1,4 +1,4 @@
-## 0.1.0
+## 0.3.0
 
 - Initial standalone release of the Cuboid Flutter MVVM runtime.
 - Exposes `CuboidView` and `CuboidViewModel` through
