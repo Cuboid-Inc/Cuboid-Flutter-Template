@@ -398,6 +398,235 @@ app.locator.dart` and `lib/app/app.router.dart` themselves are foundational
 and are never deleted by any `delete` command -- only the entries a matching
 `create` command had added to them.
 
+**`cuboid generate` -- reconciling registration code against hand-edited
+source.** `create` patches a registration file only once, at creation time.
+If an artifact's constructor is hand-edited afterward (a parameter added,
+removed, or retyped), the registration call it was created with no longer
+matches and the project stops compiling -- the registration call is never
+re-derived automatically just because the source changed. `cuboid generate
+<artifact> [name]` (or bare `cuboid generate`, which runs every implemented
+reconciler across every registered artifact) re-reads each registered
+artifact's *current* source and rewrites its one registration call to match,
+without ever generating code for the artifact itself:
+
+```text
+cuboid generate                     # every implemented reconciler, every artifact
+cuboid generate bottomsheet         # every registered bottom sheet
+cuboid generate bottomsheet <name>  # one bottom sheet, by name
+cuboid generate dialog [name]       # app.dialogs.dart, same algorithm as bottomsheet
+cuboid generate view [name]         # app.router.dart; [name] is the View's own name
+cuboid generate service [name]      # app.locator.dart (services and repositories)
+cuboid generate feature [name]      # dispatches to that feature's repository + View/route
+cuboid generate --watch             # one full pass, then re-reconcile on every lib/ change
+cuboid generate <artifact> --watch  # same, scoped to one artifact (no name filter)
+```
+
+All five categories are implemented: `bottomsheet`, `dialog`, and `view`
+reconcile one registration-map entry each (`app.bottomsheets.dart`,
+`app.dialogs.dart`, `app.router.dart`); `service` reconciles
+`app.locator.dart` registrations (services *and* repositories -- there is no
+separate `repository` category, matching how `create` already treats a
+repository as part of a feature, not a standalone artifact); `feature`
+doesn't reconcile a registry of its own -- it dispatches directly to the one
+`service`-style registration named `<PascalCase>Repository` and to the
+`view` reconciler for the View/route sharing the feature's name, so it is
+deliberately left out of bare `cuboid generate`'s own artifact loop (running
+`service` and `view` already covers everything `feature` would touch again).
+
+Discovery reads the registration file's existing entries structurally (via
+`package:analyzer`'s AST, not regex) and resolves each one's import back to
+a real source file. An entry whose call isn't exactly one of the two
+CLI-managed shapes -- zero arguments, or every argument a `locator<T>()`
+call (optionally combined with the runtime-args mechanism below) -- has
+already been hand-customized; it is left completely untouched and reported,
+never guessed at, matching how a migration treats a file that doesn't match
+its expected shape (see below). For a matched entry, the reconciler reads
+the *exact* constructor the registration currently invokes (unnamed or
+named) and rebuilds its argument list from scratch against that
+constructor's live parameters -- added, removed, and retyped parameters are
+all handled by the same rebuild rather than by diffing the old call, and a
+second run that finds nothing left to change is a no-op.
+
+Sourcing a required parameter with no default starts by resolving its
+*declared type* to a single project source file -- following the parameter's
+own file's imports, `package:$packageName/...` or a plain relative import,
+to whichever one directly declares a class of that exact name. That
+resolution has exactly three outcomes, and they are **not interchangeable**:
+
+- **Resolved** -- a project-local import leads to a file that itself
+  declares a class with this name. Only now does the reconciler look at
+  `app.locator.dart`: if exactly one registration resolves (the same way) to
+  that same file, the parameter is sourced **by dependency injection**, as
+  `locator<T>()`. Before accepting the match, it checks the *current*
+  `app.locator.dart` dependency graph (every existing registration's own
+  `locator<T>()` calls, not just the entry being reconciled) for a cycle
+  through that type, and refuses to wire it if one exists, naming the full
+  cycle. Zero matches falls through to the runtime-args mechanism below --
+  resolved, just not registered. More than one match is refused as an
+  unresolvable ambiguity rather than guessed.
+- **External** -- no project-local import resolves this type at all. This
+  splits further:
+  - a Dart/Flutter SDK type (`dart:...`, `package:flutter/...`), or simply no
+    matching import (an implicit `dart:core` name such as `String`) -- never
+    an `app.locator.dart` registration either way, so it goes straight to the
+    runtime-args mechanism below with no uncertainty involved;
+  - a genuine third-party or sibling-package type (e.g. `SharedPreferences`
+    from `package:shared_preferences/...`) -- still matched against
+    `app.locator.dart`, but by type name **and** a shared import URI (does
+    `app.locator.dart` import the same package, and register that same type
+    name?) rather than declaring-file identity, since there is no project
+    file to resolve to. A bare name match alone is never enough: a
+    third-party type sharing a name with an unrelated registration from a
+    *different* package is never mistaken for a match. Zero matches falls
+    through to the runtime-args mechanism exactly like an SDK type; more
+    than one match is refused as an ambiguity, the same as the resolved case.
+- **Ambiguous** -- a project-local import leads to a real file, but that
+  file doesn't itself declare this name as a plain class: a prefixed type
+  reference (`foo.Bar` via `import '...' as foo;`, which this tool doesn't
+  follow), a barrel file that only re-exports the name, or a
+  typedef/mixin/extension type/enum of that name. The real class this type
+  denotes might exist and might even be registered, but the tool can't tell
+  -- this is always a **hard error** naming the parameter and why, and
+  `cuboid generate` writes nothing for that entry. An ambiguous
+  result is never reinterpreted as "not registered, use runtime args" --
+  only a resolved-with-zero-matches or an external type legitimately reaches
+  that fallback.
+
+The runtime-args mechanism itself (`bottomsheet` and `dialog` only -- see
+**View/route runtime args** below for how `view` differs): the showing
+service's `show<TModel, TResult>()` (`BottomSheetService` or `DialogService`)
+gains an optional `{Object? args}` parameter (a one-time, idempotent bump,
+applied only when a reconciled entry actually needs it) forwarded as
+`routeSettings: args == null ? null : RouteSettings(arguments: args)`; the
+registration entry then reads it back via
+`ModalRoute.of(context)!.settings.arguments!`, cast directly to the
+parameter's type when there is exactly one such parameter, or to an
+anonymous Dart record combining all of them when there are two or more. No
+new generated file or class is introduced for this -- the record type is
+regenerated inline every run, so there is nothing separate to go stale.
+`cuboid generate` cannot update the call sites that invoke `.show()` with
+the new `args:` value, since it has no way to know what real data belongs
+there; that remains a manual follow-up. The bump itself only ever happens
+against `show`'s *exact*, whitespace-normalized body text -- the original
+generated shape, or this reconciler's own bumped shape -- compared in full,
+not just its signature; a signature that still looks unbumped but whose body
+has been hand-customized is refused exactly like any other unmanaged shape,
+never silently overwritten. `bottomsheet` and `dialog` share one engine for
+all of this (registry discovery, CLI-managed-shape classification, the
+service bump) parameterized by artifact name, registry path, map variable
+name, and showing-service details -- the two registries are structurally
+identical, so the algorithm lives once rather than being duplicated per
+artifact kind.
+
+**View/route runtime args.** `lib/app/app.router.dart`'s `appRoutes` map is
+also a `Map<_, WidgetBuilder>`, but keyed by `Routes.<name>` (a route
+constant reference) rather than a bare `Type` literal, and
+`onGenerateRoute` already threads `RouteSettings` through to
+`CuboidPageRoute` unmodified -- there is no showing service in front of a
+route the way `BottomSheetService`/`DialogService` sit in front of a sheet
+or dialog. So a View's runtime-args parameter is read the same way
+(`ModalRoute.of(context)!.settings.arguments!`, direct cast or anonymous
+record), but with **no infrastructure bump of any kind**: the mechanism
+`cuboid generate view` relies on already exists in every generated project,
+unconditionally.
+
+**`cuboid generate service [name]` -- services and repositories.**
+Reconciles every (or one named) registration in `lib/app/app.locator.dart`
+against its class's *current* constructor. Every required parameter is
+sourced via `locator<T>()` only -- there is no runtime-args fallback here (a
+service/repository is built once, at locator-setup time, with no
+`BuildContext` or route arguments ever in scope) -- so a parameter that
+can't be matched to exactly one other registration is always a hard error,
+including a callback/function-typed parameter (never locator-sourceable) and
+a generic parameter type (out of scope, same as the other reconcilers).
+Discovery recognizes the same two CLI-managed shapes as everywhere else,
+specialized for a registration with no runtime-args option: zero arguments,
+or every argument `locator<T>()` (positional or named) -- anything else is
+hand-customized, skipped and reported. A registered type with no
+project-local source file at all (a third-party type registered directly,
+e.g. a raw `SharedPreferences` instance) is also skipped and reported rather
+than guessed at: there is no constructor to compare against. Before applying
+anything, cycle detection runs over the *whole resulting* locator graph --
+original edges for every registration this run isn't touching, freshly
+planned edges for every one it is -- and reports the full cycle for any
+rewritten registration that ends up participating in one; a per-parameter
+check alone (against the graph as it stood before this run) can't see a
+cycle created by two sibling entries reconciled in the same run. A class
+with no declared constructor at all (`class FooService {}`, what `cuboid
+create service` itself emits) still has a real, implicit, zero-parameter
+constructor Dart synthesizes -- treated as such rather than "doesn't exist"
+-- but a zero-argument call is otherwise left exactly as written (including
+whether it says `const`) whenever it already had zero arguments, since an
+implicit constructor's `const`-eligibility can't be read off a declaration
+that doesn't exist, and the two CLI templates that emit one already
+disagree (`cuboid create service` never uses `const`; `cuboid create
+feature`'s repository always does) -- guessing either way risked flipping
+one of those conventions on every run.
+
+**`cuboid generate feature [name]`.** Not a registry of its own: dispatches
+directly to the `app.locator.dart` registration named `<PascalCase>Repository`
+(by exact type name, bypassing the `_service`-suffix CLI-name convention
+`cuboid generate service` itself uses) and to `cuboid generate view`'s
+reconciler for the View/route sharing the feature's name. The two
+reconcilers run -- and fail -- independently: a repository error doesn't
+block the View from being reconciled, and vice versa; this is not one atomic
+operation across both registries, only each registry's own write is atomic.
+With no name, every locator registration and every route are reconciled --
+the same coverage running `service` and `view` separately would give, as one
+command.
+
+Because there is no persistent state file across runs, a later run cannot
+otherwise tell "an import this reconciler added" apart from "an import a
+developer added by hand." Every import a `bottomsheet`/`dialog`/`view`
+reconciler inserts (the one `app.locator.dart` import its registry needs
+once any entry sources a parameter via `locator<T>()`) carries a trailing
+`// @cuboid-generate-import` marker; only a line carrying that exact marker
+is ever removed again, once nothing remaining needs it. An import lacking
+the marker -- including one that looks identical but was hand-added -- is
+never touched, no matter how unused it looks.
+
+`--dry-run` prints, per changed entry, the exact old and new registration
+text, writes nothing, and exits non-zero if any entry could not be
+reconciled. A real run that touches more than one file (the registration
+file, and a showing service when its signature needs the one-time bump)
+stages every change to a temp file first and only renames them all once
+every write has succeeded, restoring any already-renamed file if a later one
+fails -- the same guarantee multi-file atomicity already gets everywhere
+else in this contract, just generalized past a single file. Every changed
+file is passed through `dart format` before the run finishes.
+
+**`cuboid generate --watch`.** Runs one full reconcile pass (whatever
+artifact filter was given, or every implemented reconciler with none), then
+keeps watching `lib/` (recursively) and re-runs that same pass, debounced
+(~500ms of quiet after the last change before triggering), until `Ctrl+C`.
+A `--watch` run never takes a name filter -- only an optional artifact.
+Errors from a triggered pass are printed the same way a one-shot run would,
+but never stop the watch loop: it keeps watching after reporting them. Self
+-write loop prevention doesn't guess which path the reconciler is about to
+touch next; every pass can only ever write one of a small, fixed set of
+registry files (`app.locator.dart`, `app.router.dart`,
+`app.bottomsheets.dart`, `app.dialogs.dart`, and the two showing services),
+so right after every pass (the first, pre-watch one included) the watch loop
+snapshots each of those files' current contents, and silently drops a
+filesystem notification for one of them whose contents still match that
+snapshot -- the pass's own write landing on disk, not a real edit. A
+notification for anything else (an artifact's own source file) always
+schedules the next debounced trigger.
+
+**Known limitations, across every reconciler.** Only a *required* parameter
+with no default is ever sourced -- an optional or nullable parameter (one
+with a default, or a non-required named parameter) is never added to a
+regenerated call even when its type would otherwise resolve via
+`locator<T>()`, so adding one intentionally and expecting it wired still
+needs a manual edit. `cuboid generate` also never scans the rest of the
+codebase for call sites that invoke a reconciled entry (`.show()` on a
+bottom sheet/dialog service, `Navigator.pushNamed` for a route, or any other
+caller of a reconciled service/repository); it only ever rewrites the one
+registration/registration-call site itself. A newly required `args:` value
+(bottom sheet/dialog) or route `arguments:` value (view) is never populated
+automatically -- there is no way to know what real data belongs there -- so
+supplying it at each call site remains a manual follow-up every time.
+
 **Project architecture versioning and migration.** Distinct from the Cuboid
 CLI's own version and from the `cuboid_flutter` runtime package's version, a
 generated project's *architecture version* tracks which generation of

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:args/command_runner.dart';
@@ -12,6 +13,12 @@ import 'package:cuboid/src/dialog/delete_dialog.dart';
 import 'package:cuboid/src/doctor/doctor.dart';
 import 'package:cuboid/src/feature/create_feature.dart';
 import 'package:cuboid/src/feature/delete_feature.dart';
+import 'package:cuboid/src/generate/bottomsheet_reconciler.dart';
+import 'package:cuboid/src/generate/dialog_reconciler.dart';
+import 'package:cuboid/src/generate/generate_watch.dart';
+import 'package:cuboid/src/generate/locator_reconciler.dart';
+import 'package:cuboid/src/generate/route_reconciler.dart';
+import 'package:cuboid/src/generate/service_reconciler.dart';
 import 'package:cuboid/src/migrate/upgrade.dart';
 import 'package:cuboid/src/model/create_model.dart';
 import 'package:cuboid/src/route/delete_route.dart';
@@ -83,6 +90,11 @@ class CuboidCommandRunner extends CommandRunner<int> {
     DoctorService? doctorService,
     UpgradeService? upgradeService,
     ConfirmPrompt? confirmUpgrade,
+    BottomSheetReconcilerService? bottomSheetReconcilerService,
+    DialogReconcilerService? dialogReconcilerService,
+    ViewReconcilerService? viewReconcilerService,
+    ServiceReconcilerService? serviceReconcilerService,
+    LocatorReconcilerService? locatorReconcilerService,
   }) : _stdout = stdout ?? ioStdout,
        _stderr = stderr ?? ioStderr,
        _createProjectService = createProjectService ?? CreateProjectService(),
@@ -113,6 +125,16 @@ class CuboidCommandRunner extends CommandRunner<int> {
        _upgradeService = upgradeService ?? UpgradeService(),
        _confirmUpgrade =
            confirmUpgrade ?? _defaultConfirmUpgrade(stdout ?? ioStdout),
+       _bottomSheetReconcilerService =
+           bottomSheetReconcilerService ?? BottomSheetReconcilerService(),
+       _dialogReconcilerService =
+           dialogReconcilerService ?? DialogReconcilerService(),
+       _viewReconcilerService =
+           viewReconcilerService ?? ViewReconcilerService(),
+       _serviceReconcilerService =
+           serviceReconcilerService ?? ServiceReconcilerService(),
+       _locatorReconcilerService =
+           locatorReconcilerService ?? LocatorReconcilerService(),
        super('cuboid', 'Command-line tools for Cuboid Flutter projects.') {
     argParser.addFlag(
       'version',
@@ -180,10 +202,26 @@ class CuboidCommandRunner extends CommandRunner<int> {
         confirm: _confirmUpgrade,
       ),
     );
+    addCommand(
+      GenerateCommand(
+        stdout: _stdout,
+        stderr: _stderr,
+        bottomSheetReconcilerService: _bottomSheetReconcilerService,
+        dialogReconcilerService: _dialogReconcilerService,
+        viewReconcilerService: _viewReconcilerService,
+        serviceReconcilerService: _serviceReconcilerService,
+        locatorReconcilerService: _locatorReconcilerService,
+      ),
+    );
   }
 
   final IOSink _stdout;
   final IOSink _stderr;
+  final BottomSheetReconcilerService _bottomSheetReconcilerService;
+  final DialogReconcilerService _dialogReconcilerService;
+  final ViewReconcilerService _viewReconcilerService;
+  final ServiceReconcilerService _serviceReconcilerService;
+  final LocatorReconcilerService _locatorReconcilerService;
   final CreateProjectService _createProjectService;
   final CreateFeatureService _createFeatureService;
   final CreateBottomSheetService _createBottomSheetService;
@@ -1666,6 +1704,450 @@ class UpgradeCommand extends Command<int> {
   }
 }
 
+/// Artifact categories whose registration file a `cuboid generate`
+/// reconciler currently rewrites.
+const _knownGenerateArtifacts = <String>[
+  'bottomsheet',
+  'dialog',
+  'view',
+  'service',
+];
+
+/// `feature` is dispatched explicitly (`cuboid generate feature [name]`) but
+/// deliberately left out of [_knownGenerateArtifacts]'s bare-`cuboid
+/// generate` loop: it composes the `service` (its repository) and `view`
+/// (its View/route) reconcilers, both of which already run as part of that
+/// same bare pass, so adding it there would only reconcile the same two
+/// registries a second time for no new coverage.
+const _dispatchOnlyGenerateArtifacts = <String>['feature'];
+
+/// Artifact categories planned for `cuboid generate` but not yet
+/// implemented -- matching the "known but not yet implemented" convention
+/// `CreateCommand` already uses for artifacts outside its own shipped set.
+
+class GenerateCommand extends Command<int> {
+  GenerateCommand({
+    IOSink? stdout,
+    IOSink? stderr,
+    BottomSheetReconcilerService? bottomSheetReconcilerService,
+    DialogReconcilerService? dialogReconcilerService,
+    ViewReconcilerService? viewReconcilerService,
+    ServiceReconcilerService? serviceReconcilerService,
+    LocatorReconcilerService? locatorReconcilerService,
+  }) : _stdout = stdout ?? ioStdout,
+       _stderr = stderr ?? ioStderr,
+       _bottomSheetReconcilerService =
+           bottomSheetReconcilerService ?? BottomSheetReconcilerService(),
+       _dialogReconcilerService =
+           dialogReconcilerService ?? DialogReconcilerService(),
+       _viewReconcilerService =
+           viewReconcilerService ?? ViewReconcilerService(),
+       _serviceReconcilerService =
+           serviceReconcilerService ?? ServiceReconcilerService(),
+       _locatorReconcilerService =
+           locatorReconcilerService ?? LocatorReconcilerService() {
+    argParser.addFlag(
+      'dry-run',
+      negatable: false,
+      help: 'Print the reconciliation plan without writing anything.',
+    );
+    argParser.addFlag(
+      'watch',
+      negatable: false,
+      help:
+          'Run a full reconcile once, then keep watching lib/ and '
+          're-reconcile (debounced) on every change until Ctrl+C.',
+    );
+  }
+
+  final IOSink _stdout;
+  final IOSink _stderr;
+  final BottomSheetReconcilerService _bottomSheetReconcilerService;
+  final DialogReconcilerService _dialogReconcilerService;
+  final ViewReconcilerService _viewReconcilerService;
+  final ServiceReconcilerService _serviceReconcilerService;
+  final LocatorReconcilerService _locatorReconcilerService;
+
+  @override
+  String get name => 'generate';
+
+  @override
+  String get description =>
+      "Reconcile a registration file against its artifacts' current "
+      'source, after a hand-edit (e.g. a new constructor parameter) leaves '
+      'them out of sync.';
+
+  @override
+  String get invocation => 'cuboid generate [options] [artifact] [name]';
+
+  @override
+  String get usageFooter =>
+      'Canonical namespace: cuboid generate [artifact] [name] [options]\n'
+      'With no artifact, every implemented reconciler runs across every '
+      'registered artifact.\n'
+      'Implemented artifact reconcilers: '
+      '${_knownGenerateArtifacts.join(', ')}.\n'
+      'Also dispatchable directly (composes the reconcilers above, so it '
+      "isn't part of bare cuboid generate's own loop): "
+      '${_dispatchOnlyGenerateArtifacts.join(', ')}.\n'
+      'This never generates code for the artifact itself -- only the one '
+      'registration call (and, for bottom sheets and dialogs, their '
+      'showing service\'s show signature, once) is ever rewritten.';
+
+  @override
+  void printUsage() {
+    _stdout.writeln(usage);
+  }
+
+  @override
+  Future<int> run() async {
+    final rest = argResults!.rest;
+    final dryRun = argResults!['dry-run'] as bool;
+    final watch = argResults!['watch'] as bool;
+
+    if (rest.length > 2) {
+      throw UsageException('Expected an artifact and an optional name.', usage);
+    }
+    final artifact = rest.isEmpty ? null : rest.first;
+    final name = rest.length > 1 ? rest[1] : null;
+
+    if (artifact != null &&
+        !_knownGenerateArtifacts.contains(artifact) &&
+        !_dispatchOnlyGenerateArtifacts.contains(artifact)) {
+      _stderr.writeln('Unknown generate artifact "$artifact".');
+      _stderr.writeln(
+        'Known artifacts: '
+        '${[..._knownGenerateArtifacts, ..._dispatchOnlyGenerateArtifacts].join(', ')}.',
+      );
+      return 64;
+    }
+
+    if (watch) {
+      if (name != null) {
+        throw UsageException(
+          '--watch does not support a name filter; specify at most an '
+          'artifact.',
+          usage,
+        );
+      }
+      return _runWatch(artifact: artifact, dryRun: dryRun);
+    }
+
+    return _runOnce(artifact: artifact, name: name, dryRun: dryRun);
+  }
+
+  Future<int> _runOnce({
+    required String? artifact,
+    required String? name,
+    required bool dryRun,
+  }) async {
+    if (artifact == null) {
+      var exitCode = 0;
+      for (final known in _knownGenerateArtifacts) {
+        final result = await _runArtifact(
+          artifact: known,
+          name: null,
+          dryRun: dryRun,
+        );
+        if (result != 0) {
+          exitCode = result;
+        }
+      }
+      return exitCode;
+    }
+    if (artifact == 'feature') {
+      return _runFeature(name: name, dryRun: dryRun);
+    }
+    return _runArtifact(artifact: artifact, name: name, dryRun: dryRun);
+  }
+
+  /// The fixed, small set of registry files any reconcile pass could ever
+  /// write -- used for [GenerateWatchLoop]'s self-write loop prevention.
+  /// No reconciler ever touches an artifact's own source file, only one of
+  /// these.
+  List<String> _trackedRegistryPaths() {
+    final root = Directory.current.absolute.path;
+    final sep = Platform.pathSeparator;
+    return [
+      '$root${sep}lib${sep}app${sep}app.locator.dart',
+      '$root${sep}lib${sep}app${sep}app.router.dart',
+      '$root${sep}lib${sep}app${sep}app.bottomsheets.dart',
+      '$root${sep}lib${sep}app${sep}app.dialogs.dart',
+      '$root${sep}lib${sep}core${sep}services${sep}bottom_sheet_service.dart',
+      '$root${sep}lib${sep}core${sep}services${sep}dialog_service.dart',
+    ];
+  }
+
+  Future<int> _runWatch({
+    required String? artifact,
+    required bool dryRun,
+  }) async {
+    final libDir = Directory(
+      '${Directory.current.absolute.path}${Platform.pathSeparator}lib',
+    );
+    if (!libDir.existsSync()) {
+      _stderr.writeln('lib/ was not found; nothing to watch.');
+      return 1;
+    }
+
+    await _runOnce(artifact: artifact, name: null, dryRun: dryRun);
+
+    final watchLoop = GenerateWatchLoop(
+      onTrigger: () async {
+        _stdout.writeln('Change detected, reconciling...');
+        await _runOnce(artifact: artifact, name: null, dryRun: dryRun);
+      },
+      trackedPaths: _trackedRegistryPaths(),
+      onError: (error, stackTrace) => _stderr.writeln('$error'),
+    );
+    watchLoop.snapshot();
+    watchLoop.start(watchDirectoryPaths(libDir));
+
+    _stdout.writeln('Watching lib/ for changes. Press Ctrl+C to stop.');
+    final completer = Completer<int>();
+    final sigintSubscription = ProcessSignal.sigint.watch().listen((_) {
+      if (!completer.isCompleted) {
+        completer.complete(0);
+      }
+    });
+    final exitCode = await completer.future;
+    await sigintSubscription.cancel();
+    await watchLoop.stop();
+    return exitCode;
+  }
+
+  Future<int> _runArtifact({
+    required String artifact,
+    required String? name,
+    required bool dryRun,
+  }) {
+    switch (artifact) {
+      case 'bottomsheet':
+        return _runBottomSheet(name: name, dryRun: dryRun);
+      case 'dialog':
+        return _runDialog(name: name, dryRun: dryRun);
+      case 'view':
+        return _runView(name: name, dryRun: dryRun);
+      case 'service':
+        return _runService(name: name, dryRun: dryRun);
+    }
+    throw StateError('Unhandled generate artifact "$artifact".');
+  }
+
+  /// `cuboid generate feature [name]`: reconciles a feature's repository
+  /// (an `app.locator.dart` registration named `<PascalCase>Repository`,
+  /// dispatched directly against that exact type name -- feature
+  /// repositories don't follow the `_service` CLI-name suffix convention
+  /// `cuboid generate service` itself uses) and its View/route (same name as
+  /// the feature, dispatched through [ViewReconcilerService] exactly like
+  /// `cuboid generate view`). With no name, every locator registration and
+  /// every route is reconciled -- the same full breadth as running `cuboid
+  /// generate service` and `cuboid generate view` separately, just as one
+  /// command.
+  Future<int> _runFeature({required String? name, required bool dryRun}) async {
+    String? repositoryTypeName;
+    if (name != null) {
+      final words = name.trim().replaceAll('-', '_').toLowerCase().split('_');
+      repositoryTypeName = '${_pascalCase(words)}Repository';
+    }
+
+    var exitCode = 0;
+    try {
+      final result = await _locatorReconcilerService.reconcile(
+        ReconcileLocatorInput(typeName: repositoryTypeName, dryRun: dryRun),
+      );
+      _writeLocatorResult(result);
+    } on ReconcileLocatorException catch (error) {
+      for (final line in error.message.split('\n')) {
+        _stderr.writeln(line);
+      }
+      exitCode = 1;
+    }
+
+    final viewExitCode = await _runView(name: name, dryRun: dryRun);
+    if (viewExitCode != 0) {
+      exitCode = viewExitCode;
+    }
+    return exitCode;
+  }
+
+  Future<int> _runView({required String? name, required bool dryRun}) async {
+    try {
+      final result = await _viewReconcilerService.reconcile(
+        ReconcileViewInput(name: name, dryRun: dryRun),
+      );
+      if (result.dryRun) {
+        _stdout.writeln('Dry run: no files were written.');
+      }
+      for (final outcome in result.skipped) {
+        _stdout.writeln('Skipped: ${outcome.skippedReason}');
+      }
+      for (final outcome in result.changed) {
+        _stdout.writeln(
+          'Reconciled Routes.${outcome.routeConstantName} '
+          '(${outcome.viewClassName}):',
+        );
+        _stdout.writeln('- old: ${outcome.oldText}');
+        _stdout.writeln('- new: ${outcome.newText}');
+      }
+      _stdout.writeln(
+        '${result.changed.length} reconciled, ${result.unchanged.length} '
+        'unchanged, ${result.skipped.length} skipped.',
+      );
+      return 0;
+    } on ReconcileViewException catch (error) {
+      for (final line in error.message.split('\n')) {
+        _stderr.writeln(line);
+      }
+      return 1;
+    }
+  }
+
+  Future<int> _runService({required String? name, required bool dryRun}) async {
+    try {
+      final result = await _serviceReconcilerService.reconcile(
+        ReconcileServiceInput(name: name, dryRun: dryRun),
+      );
+      if (result.dryRun) {
+        _stdout.writeln('Dry run: no files were written.');
+      }
+      for (final outcome in result.skipped) {
+        _stdout.writeln('Skipped: ${outcome.skippedReason}');
+      }
+      for (final outcome in result.changed) {
+        _stdout.writeln('Reconciled ${outcome.serviceClassName}:');
+        _stdout.writeln('- old: ${outcome.oldText}');
+        _stdout.writeln('- new: ${outcome.newText}');
+      }
+      _stdout.writeln(
+        '${result.changed.length} reconciled, ${result.unchanged.length} '
+        'unchanged, ${result.skipped.length} skipped.',
+      );
+      return 0;
+    } on ReconcileServiceException catch (error) {
+      for (final line in error.message.split('\n')) {
+        _stderr.writeln(line);
+      }
+      return 1;
+    }
+  }
+
+  void _writeLocatorResult(ReconcileLocatorResult result) {
+    if (result.dryRun) {
+      _stdout.writeln('Dry run: no files were written.');
+    }
+    for (final outcome in result.skipped) {
+      _stdout.writeln('Skipped: ${outcome.skippedReason}');
+    }
+    for (final outcome in result.changed) {
+      _stdout.writeln('Reconciled ${outcome.typeName}:');
+      _stdout.writeln('- old: ${outcome.oldText}');
+      _stdout.writeln('- new: ${outcome.newText}');
+    }
+    _stdout.writeln(
+      '${result.changed.length} reconciled, ${result.unchanged.length} '
+      'unchanged, ${result.skipped.length} skipped.',
+    );
+  }
+
+  Future<int> _runBottomSheet({
+    required String? name,
+    required bool dryRun,
+  }) async {
+    try {
+      final result = await _bottomSheetReconcilerService.reconcile(
+        ReconcileBottomSheetInput(name: name, dryRun: dryRun),
+      );
+      _writeBuilderMapResult(
+        dryRun: result.dryRun,
+        skipped: result.skipped.map((o) => o.skippedReason!),
+        changed: result.changed.map(
+          (o) => (
+            label: '${o.modelClassName} (${o.sheetClassName})',
+            oldText: o.oldText,
+            newText: o.newText,
+          ),
+        ),
+        serviceBumped: result.serviceBumped,
+        serviceBumpMessage:
+            'lib/core/services/bottom_sheet_service.dart: added the '
+            'optional args parameter to show<TModel, TResult>().',
+        reconciledCount: result.changed.length,
+        unchangedCount: result.unchanged.length,
+        skippedCount: result.skipped.length,
+      );
+      return 0;
+    } on ReconcileBottomSheetException catch (error) {
+      for (final line in error.message.split('\n')) {
+        _stderr.writeln(line);
+      }
+      return 1;
+    }
+  }
+
+  Future<int> _runDialog({required String? name, required bool dryRun}) async {
+    try {
+      final result = await _dialogReconcilerService.reconcile(
+        ReconcileDialogInput(name: name, dryRun: dryRun),
+      );
+      _writeBuilderMapResult(
+        dryRun: result.dryRun,
+        skipped: result.skipped.map((o) => o.skippedReason!),
+        changed: result.changed.map(
+          (o) => (
+            label: '${o.modelClassName} (${o.dialogClassName})',
+            oldText: o.oldText,
+            newText: o.newText,
+          ),
+        ),
+        serviceBumped: result.serviceBumped,
+        serviceBumpMessage:
+            'lib/core/services/dialog_service.dart: added the optional '
+            'args parameter to show<TModel, TResult>().',
+        reconciledCount: result.changed.length,
+        unchangedCount: result.unchanged.length,
+        skippedCount: result.skipped.length,
+      );
+      return 0;
+    } on ReconcileDialogException catch (error) {
+      for (final line in error.message.split('\n')) {
+        _stderr.writeln(line);
+      }
+      return 1;
+    }
+  }
+
+  void _writeBuilderMapResult({
+    required bool dryRun,
+    required Iterable<String> skipped,
+    required Iterable<({String label, String oldText, String newText})> changed,
+    required bool serviceBumped,
+    required String serviceBumpMessage,
+    required int reconciledCount,
+    required int unchangedCount,
+    required int skippedCount,
+  }) {
+    if (dryRun) {
+      _stdout.writeln('Dry run: no files were written.');
+    }
+    for (final reason in skipped) {
+      _stdout.writeln('Skipped: $reason');
+    }
+    for (final outcome in changed) {
+      _stdout.writeln('Reconciled ${outcome.label}:');
+      _stdout.writeln('- old: ${outcome.oldText}');
+      _stdout.writeln('- new: ${outcome.newText}');
+    }
+    if (serviceBumped) {
+      _stdout.writeln(serviceBumpMessage);
+    }
+    _stdout.writeln(
+      '$reconciledCount reconciled, $unchangedCount unchanged, '
+      '$skippedCount skipped.',
+    );
+  }
+}
+
 Future<int> runCuboid(
   List<String> arguments, {
   IOSink? stdout,
@@ -1688,3 +2170,10 @@ Future<int> runCuboid(
 IOSink get ioStdout => stdout;
 IOSink get ioStderr => stderr;
 Stdin get ioStdin => stdin;
+
+String _pascalCase(List<String> words) {
+  return words
+      .where((word) => word.isNotEmpty)
+      .map((word) => word[0].toUpperCase() + word.substring(1))
+      .join();
+}

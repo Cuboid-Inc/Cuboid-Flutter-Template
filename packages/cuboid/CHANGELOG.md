@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Cuboid CLI
+
+- `cuboid generate [artifact] [name]` reconciles a registration file against
+  an artifact's current, hand-edited source when a constructor parameter was
+  added, removed, or retyped after creation. All five categories are
+  implemented: `bottomsheet`, `dialog`, `view` (each one registration-map
+  entry), `service` (every `app.locator.dart` registration -- services and
+  repositories), and `feature` (dispatches to that feature's repository and
+  View/route). With no artifact given, every implemented reconciler runs
+  across every registered artifact. Supports `--dry-run` to preview the plan
+  without writing anything, and `--watch` to run once then keep
+  re-reconciling (debounced) as `lib/` changes, until `Ctrl+C`.
+
 ### Project migrations
 
 - `cuboid doctor` inspects the current directory (read-only) and reports

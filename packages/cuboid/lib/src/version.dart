@@ -7,4 +7,4 @@
 /// `cli/cuboid_command_runner.dart`, where it originally lived) so
 /// `create/create_project.dart` can record it in a newly generated
 /// project's `.cuboid/project.json` without importing the CLI layer.
-const cuboidVersion = '0.1.0';
+const cuboidVersion = '0.3.0';

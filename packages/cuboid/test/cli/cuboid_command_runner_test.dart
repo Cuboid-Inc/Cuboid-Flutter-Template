@@ -671,6 +671,60 @@ void main() {
     ]);
   });
 
+  test('cuboid generate service <name> auto-wires a new dependency', () async {
+    final temp = Directory.systemTemp.createTempSync('cuboid_cli_test_');
+    final previousCurrent = Directory.current;
+    addTearDown(() {
+      Directory.current = previousCurrent;
+      temp.deleteSync(recursive: true);
+    });
+    _writeServiceProject(temp, createFile: false);
+    Directory.current = temp;
+
+    final createFirst = await runCuboid(
+      ['create', 'service', 'auth_session'],
+      stdout: _memorySink(),
+      stderr: _memorySink(),
+    );
+    expect(createFirst, 0);
+    final createSecond = await runCuboid(
+      ['create', 'service', 'user_profile'],
+      stdout: _memorySink(),
+      stderr: _memorySink(),
+    );
+    expect(createSecond, 0);
+
+    final userProfileFile = File(
+      '${temp.path}/lib/core/services/user_profile_service.dart',
+    );
+    userProfileFile.writeAsStringSync(
+      "import 'package:my_app/core/services/auth_session_service.dart';\n\n"
+      'class UserProfileService {\n'
+      '  UserProfileService(this.authSession);\n\n'
+      '  final AuthSessionService authSession;\n'
+      '}\n',
+    );
+
+    final output = _memorySink();
+    final errorOutput = _memorySink();
+    final exitCode = await runCuboid(
+      ['generate', 'service', 'user_profile'],
+      stdout: output,
+      stderr: errorOutput,
+    );
+
+    expect(exitCode, 0);
+    expect(errorOutput.content, isEmpty);
+    expect(output.content, contains('Reconciled UserProfileService'));
+    final locator = File(
+      '${temp.path}/lib/app/app.locator.dart',
+    ).readAsStringSync();
+    expect(
+      locator,
+      contains('UserProfileService(locator<AuthSessionService>())'),
+    );
+  });
+
   test('create service registers every service across repeated invocations '
       '(auth, payment, notification)', () async {
     final temp = Directory.systemTemp.createTempSync('cuboid_cli_test_');
@@ -938,6 +992,362 @@ void main() {
     );
     expect(_relativeFiles(temp), beforeFiles);
   });
+
+  test('bare cuboid generate reconciles every implemented reconciler', () async {
+    final temp = Directory.systemTemp.createTempSync('cuboid_cli_test_');
+    final previousCurrent = Directory.current;
+    addTearDown(() {
+      Directory.current = previousCurrent;
+      temp.deleteSync(recursive: true);
+    });
+    _writeBottomSheetProject(temp);
+    File('${temp.path}/lib/app/app.router.dart')
+      ..parent.createSync(recursive: true)
+      ..writeAsStringSync(_routerContents());
+    Directory('${temp.path}/lib/features').createSync(recursive: true);
+    File('${temp.path}/lib/core/services/analytics_service.dart')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('class AnalyticsService {}\n');
+    Directory.current = temp;
+
+    final createSheetExitCode = await runCuboid(
+      ['create', 'bottomsheet', 'confirm_delete'],
+      stdout: _memorySink(),
+      stderr: _memorySink(),
+    );
+    expect(createSheetExitCode, 0);
+    final createDialogExitCode = await runCuboid(
+      ['create', 'dialog', 'confirm_delete'],
+      stdout: _memorySink(),
+      stderr: _memorySink(),
+    );
+    expect(createDialogExitCode, 0);
+    final createFeatureExitCode = await runCuboid(
+      ['create', 'feature', 'auth'],
+      stdout: _memorySink(),
+      stderr: _memorySink(),
+    );
+    expect(createFeatureExitCode, 0);
+
+    // Hand-edit the generated sheet and dialog to each add a new required,
+    // locator-sourceable constructor parameter -- their registration calls
+    // in app.bottomsheets.dart/app.dialogs.dart are now stale.
+    final sheetFile = File(
+      '${temp.path}/lib/shared/bottom_sheets/confirm_delete/'
+      'confirm_delete_sheet.dart',
+    );
+    final sheetContents = sheetFile.readAsStringSync();
+    expect(sheetContents, contains('const ConfirmDeleteSheet({super.key});'));
+    sheetFile.writeAsStringSync(
+      sheetContents
+          .replaceFirst(
+            'const ConfirmDeleteSheet({super.key});',
+            'const ConfirmDeleteSheet({'
+                'super.key, required this.analytics});\n\n'
+                '  final AnalyticsService analytics;',
+          )
+          .replaceFirst(
+            "import 'package:cuboid_flutter/cuboid_flutter.dart';",
+            "import 'package:cuboid_flutter/cuboid_flutter.dart';\n"
+                "import 'package:my_app/core/services/analytics_service.dart';",
+          ),
+    );
+
+    final dialogFile = File(
+      '${temp.path}/lib/shared/dialogs/confirm_delete/'
+      'confirm_delete_dialog.dart',
+    );
+    final dialogContents = dialogFile.readAsStringSync();
+    expect(dialogContents, contains('const ConfirmDeleteDialog({super.key});'));
+    dialogFile.writeAsStringSync(
+      dialogContents
+          .replaceFirst(
+            'const ConfirmDeleteDialog({super.key});',
+            'const ConfirmDeleteDialog({'
+                'super.key, required this.analytics});\n\n'
+                '  final AnalyticsService analytics;',
+          )
+          .replaceFirst(
+            "import 'package:cuboid_flutter/cuboid_flutter.dart';",
+            "import 'package:cuboid_flutter/cuboid_flutter.dart';\n"
+                "import 'package:my_app/core/services/analytics_service.dart';",
+          ),
+    );
+
+    final authViewFile = File(
+      '${temp.path}/lib/features/auth/ui/auth_view.dart',
+    );
+    authViewFile.writeAsStringSync(
+      authViewFile
+          .readAsStringSync()
+          .replaceFirst(
+            'const AuthView({super.key});',
+            'const AuthView({super.key, required this.analytics});\n\n'
+                '  final AnalyticsService analytics;',
+          )
+          .replaceFirst(
+            "import 'package:cuboid_flutter/cuboid_flutter.dart';",
+            "import 'package:cuboid_flutter/cuboid_flutter.dart';\n"
+                "import 'package:my_app/core/services/analytics_service.dart';",
+          ),
+    );
+
+    final output = _memorySink();
+    final errorOutput = _memorySink();
+    final exitCode = await runCuboid(
+      ['generate'],
+      stdout: output,
+      stderr: errorOutput,
+    );
+
+    expect(exitCode, 0);
+    expect(errorOutput.content, isEmpty);
+    expect(output.content, contains('Reconciled ConfirmDeleteSheetModel'));
+    expect(output.content, contains('Reconciled ConfirmDeleteDialogModel'));
+    expect(output.content, contains('Reconciled Routes.authView'));
+    final bottomSheets = File(
+      '${temp.path}/lib/app/app.bottomsheets.dart',
+    ).readAsStringSync();
+    expect(
+      bottomSheets,
+      contains('ConfirmDeleteSheet(analytics: locator<AnalyticsService>())'),
+    );
+    final dialogs = File(
+      '${temp.path}/lib/app/app.dialogs.dart',
+    ).readAsStringSync();
+    expect(
+      dialogs,
+      contains('ConfirmDeleteDialog(analytics: locator<AnalyticsService>())'),
+    );
+    final router = File(
+      '${temp.path}/lib/app/app.router.dart',
+    ).readAsStringSync();
+    expect(
+      router,
+      contains('AuthView(analytics: locator<AnalyticsService>())'),
+    );
+  });
+
+  test('cuboid generate dialog <name> reconciles just that dialog', () async {
+    final temp = Directory.systemTemp.createTempSync('cuboid_cli_test_');
+    final previousCurrent = Directory.current;
+    addTearDown(() {
+      Directory.current = previousCurrent;
+      temp.deleteSync(recursive: true);
+    });
+    _writeDialogProject(temp);
+    Directory.current = temp;
+
+    final createExitCode = await runCuboid(
+      ['create', 'dialog', 'confirm_delete'],
+      stdout: _memorySink(),
+      stderr: _memorySink(),
+    );
+    expect(createExitCode, 0);
+
+    final dialogFile = File(
+      '${temp.path}/lib/shared/dialogs/confirm_delete/'
+      'confirm_delete_dialog.dart',
+    );
+    dialogFile.writeAsStringSync(
+      dialogFile.readAsStringSync().replaceFirst(
+        'const ConfirmDeleteDialog({super.key});',
+        'const ConfirmDeleteDialog({super.key, required this.itemId});\n\n'
+            '  final String itemId;',
+      ),
+    );
+
+    final output = _memorySink();
+    final errorOutput = _memorySink();
+    final exitCode = await runCuboid(
+      ['generate', 'dialog', 'confirm_delete'],
+      stdout: output,
+      stderr: errorOutput,
+    );
+
+    expect(exitCode, 0);
+    expect(errorOutput.content, isEmpty);
+    expect(output.content, contains('Reconciled ConfirmDeleteDialogModel'));
+    final serviceContents = File(
+      '${temp.path}/lib/core/services/dialog_service.dart',
+    ).readAsStringSync();
+    expect(serviceContents, contains('show<TModel, TResult>({Object? args})'));
+  });
+
+  test('cuboid generate view <name> reconciles just that route', () async {
+    final temp = Directory.systemTemp.createTempSync('cuboid_cli_test_');
+    final previousCurrent = Directory.current;
+    addTearDown(() {
+      Directory.current = previousCurrent;
+      temp.deleteSync(recursive: true);
+    });
+    _writeFeatureProject(temp);
+    Directory.current = temp;
+
+    final createExitCode = await runCuboid(
+      ['create', 'feature', 'auth'],
+      stdout: _memorySink(),
+      stderr: _memorySink(),
+    );
+    expect(createExitCode, 0);
+
+    File('${temp.path}/lib/core/services/analytics_service.dart')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('class AnalyticsService {}\n');
+    final locatorFile = File('${temp.path}/lib/app/app.locator.dart');
+    locatorFile.writeAsStringSync(
+      locatorFile
+          .readAsStringSync()
+          .replaceFirst(
+            '// @cuboid-import',
+            "import 'package:my_app/core/services/analytics_service.dart';\n"
+                '// @cuboid-import',
+          )
+          .replaceFirst(
+            '// @cuboid-service',
+            '  locator.registerLazySingleton<AnalyticsService>('
+                '() => AnalyticsService());\n'
+                '  // @cuboid-service',
+          ),
+    );
+
+    final viewFile = File('${temp.path}/lib/features/auth/ui/auth_view.dart');
+    viewFile.writeAsStringSync(
+      viewFile
+          .readAsStringSync()
+          .replaceFirst(
+            'const AuthView({super.key});',
+            'const AuthView({super.key, required this.analytics});\n\n'
+                '  final AnalyticsService analytics;',
+          )
+          .replaceFirst(
+            "import 'package:cuboid_flutter/cuboid_flutter.dart';",
+            "import 'package:cuboid_flutter/cuboid_flutter.dart';\n"
+                "import 'package:my_app/core/services/analytics_service.dart';",
+          ),
+    );
+
+    final output = _memorySink();
+    final errorOutput = _memorySink();
+    final exitCode = await runCuboid(
+      ['generate', 'view', 'auth'],
+      stdout: output,
+      stderr: errorOutput,
+    );
+
+    expect(exitCode, 0);
+    expect(errorOutput.content, isEmpty);
+    expect(output.content, contains('Reconciled Routes.authView'));
+    final router = File(
+      '${temp.path}/lib/app/app.router.dart',
+    ).readAsStringSync();
+    expect(
+      router,
+      contains('AuthView(analytics: locator<AnalyticsService>())'),
+    );
+  });
+
+  test(
+    'cuboid generate feature <name> reconciles its repository and its view',
+    () async {
+      final temp = Directory.systemTemp.createTempSync('cuboid_cli_test_');
+      final previousCurrent = Directory.current;
+      addTearDown(() {
+        Directory.current = previousCurrent;
+        temp.deleteSync(recursive: true);
+      });
+      _writeFeatureProject(temp);
+      Directory.current = temp;
+
+      final createExitCode = await runCuboid(
+        ['create', 'feature', 'auth'],
+        stdout: _memorySink(),
+        stderr: _memorySink(),
+      );
+      expect(createExitCode, 0);
+
+      File('${temp.path}/lib/core/services/analytics_service.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('class AnalyticsService {}\n');
+      final locatorFile = File('${temp.path}/lib/app/app.locator.dart');
+      locatorFile.writeAsStringSync(
+        locatorFile
+            .readAsStringSync()
+            .replaceFirst(
+              '// @cuboid-import',
+              "import 'package:my_app/core/services/analytics_service.dart';\n"
+                  '// @cuboid-import',
+            )
+            .replaceFirst(
+              '// @cuboid-service',
+              '  locator.registerLazySingleton<AnalyticsService>('
+                  '() => AnalyticsService());\n'
+                  '  // @cuboid-service',
+            ),
+      );
+
+      final repositoryFile = File(
+        '${temp.path}/lib/features/auth/data/auth_repository.dart',
+      );
+      repositoryFile.writeAsStringSync(
+        repositoryFile
+            .readAsStringSync()
+            .replaceFirst(
+              'const AuthRepository();',
+              'const AuthRepository(this.analytics);\n\n'
+                  '  final AnalyticsService analytics;',
+            )
+            .replaceFirst(
+              'class AuthRepository {',
+              "import 'package:my_app/core/services/analytics_service.dart';\n\n"
+                  'class AuthRepository {',
+            ),
+      );
+
+      final viewFile = File('${temp.path}/lib/features/auth/ui/auth_view.dart');
+      viewFile.writeAsStringSync(
+        viewFile
+            .readAsStringSync()
+            .replaceFirst(
+              'const AuthView({super.key});',
+              'const AuthView({super.key, required this.analytics});\n\n'
+                  '  final AnalyticsService analytics;',
+            )
+            .replaceFirst(
+              "import 'package:cuboid_flutter/cuboid_flutter.dart';",
+              "import 'package:cuboid_flutter/cuboid_flutter.dart';\n"
+                  "import 'package:my_app/core/services/analytics_service.dart';",
+            ),
+      );
+
+      final output = _memorySink();
+      final errorOutput = _memorySink();
+      final exitCode = await runCuboid(
+        ['generate', 'feature', 'auth'],
+        stdout: output,
+        stderr: errorOutput,
+      );
+
+      expect(exitCode, 0);
+      expect(errorOutput.content, isEmpty);
+      expect(output.content, contains('Reconciled AuthRepository'));
+      expect(output.content, contains('Reconciled Routes.authView'));
+      final locatorContents = File(
+        '${temp.path}/lib/app/app.locator.dart',
+      ).readAsStringSync();
+      expect(
+        locatorContents,
+        contains('AuthRepository(locator<AnalyticsService>())'),
+      );
+      final router = File(
+        '${temp.path}/lib/app/app.router.dart',
+      ).readAsStringSync();
+      expect(
+        router,
+        contains('AuthView(analytics: locator<AnalyticsService>())'),
+      );
+    },
+  );
 
   test('create dialog with dry-run creates no files', () async {
     final temp = Directory.systemTemp.createTempSync('cuboid_cli_test_');

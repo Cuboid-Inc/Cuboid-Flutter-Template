@@ -122,6 +122,54 @@ per-command contracts (generated files, registration behavior, safety
 guarantees) live in
 [ARCHITECTURE.md §9](ARCHITECTURE.md#9-cuboid-cli-command-contract).
 
+If a registered artifact's constructor is hand-edited later (a parameter
+added, removed, or retyped) its registration call falls out of sync and the
+project stops compiling. `cuboid generate <artifact> [name]` reconciles a
+registration file against the *current* shape of each registered artifact's
+source:
+
+```text
+cuboid generate                     # reconciles every implemented reconciler
+cuboid generate bottomsheet              # reconciles every registered bottom sheet
+cuboid generate bottomsheet <name>       # reconciles one bottom sheet
+cuboid generate dialog [name]            # app.dialogs.dart, same algorithm as bottomsheet
+cuboid generate view [name]              # app.router.dart; [name] is the View's own name
+cuboid generate service [name]           # app.locator.dart (services and repositories)
+cuboid generate feature [name]           # that feature's repository plus its View/route
+cuboid generate --watch                  # one full pass, then re-reconcile on every lib/ change
+```
+
+This never generates code for the artifact itself -- only the one
+registration call is rewritten (plus, once, the showing service's `show`
+signature for a bottom sheet/dialog that needs runtime data no other
+mechanism can supply; a View never needs that bump, since
+`app.router.dart` already threads route arguments through unconditionally).
+A new required constructor parameter's type is resolved to a single
+declaring file first; only once that succeeds and exactly one
+`app.locator.dart` registration matches it is the parameter wired as
+`locator<T>()` -- a third-party type (e.g. `SharedPreferences`) is matched
+the same way, but by type name *and* a shared import URI, since there's no
+project file to resolve to. A type that resolves but isn't registered, or is
+a Dart/Flutter SDK type with no project declaration at all (`String`, `int`,
+`Color`, ...), is read instead at the call site via
+`ModalRoute.of(context)!.settings.arguments!` (bottom sheet, dialog, view) --
+cast directly for one such parameter or combined into an anonymous record
+for two or more. `service`/`feature` have no such fallback: every required
+parameter must be `locator<T>()`-sourceable, so a callback/function-typed
+parameter, a generic type, or a type with zero or multiple registration
+matches is always an error there. A type that can't be resolved at all -- an
+import prefix this tool doesn't follow, a barrel re-export, or a
+typedef/mixin/extension type -- is a hard error, never a guess dressed up as
+runtime data. `--dry-run` previews the plan; a hand-customized registration
+entry (including a showing service's `show`, checked by its full body, not
+just its signature) is left completely untouched and reported rather than
+guessed at; a parameter whose locator match is genuinely ambiguous (or whose
+locator dependency is circular, checked over the whole `app.locator.dart`
+graph) is reported as an error rather than wired incorrectly. `--watch` runs
+one full pass, then keeps re-running it (debounced ~500ms) as `lib/` changes,
+until `Ctrl+C`, printing errors without stopping. Full contract in
+[ARCHITECTURE.md §9](ARCHITECTURE.md#9-cuboid-cli-command-contract).
+
 Reverse most of the above with `cuboid delete <artifact>`:
 
 ```text
