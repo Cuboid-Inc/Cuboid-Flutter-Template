@@ -1,0 +1,8 @@
+tags:
+  compile:
+    description: >-
+      Compile-backed generate tests: build a real, `flutter pub get`-resolved
+      project and check the reconcilers' output with `flutter analyze`.
+      Slower than the rest of the suite. Included by default in `dart test`;
+      run only this subset with `dart test --tags=compile`, or skip it with
+      `dart test --exclude-tags=compile`.
